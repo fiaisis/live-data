@@ -9,7 +9,7 @@ class States(Enum):
 
 class ReductionContext:
     def __init__(self):
-        self.current_state = States.WAITINGFORRUN
+        self.current_state = States.STANDBY
 
     def process_event(self, event):
         match (self.current_state, event):
