@@ -2,7 +2,7 @@ from enum import Enum, auto
 
 
 class States(Enum):
-    WAITINGFORRUN = auto()
+    STANDBY = auto()
     INITIALIZINGWORKSPACE = auto()
     REALTIMEPROCESSING = auto()
 
