@@ -11,8 +11,8 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
-from kafka import KafkaConsumer, TopicPartition
 import redis
+from kafka import KafkaConsumer, TopicPartition
 from streaming_data_types.fbschemas.run_start_pl72.RunStart import RunStart
 from streaming_data_types.fbschemas.run_stop_6s4t.RunStop import RunStop
 
