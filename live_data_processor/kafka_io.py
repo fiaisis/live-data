@@ -11,6 +11,7 @@ import os
 from datetime import UTC, datetime
 from typing import Any
 
+import redis
 from kafka import KafkaConsumer, TopicPartition
 from streaming_data_types.fbschemas.run_start_pl72.RunStart import RunStart
 from streaming_data_types.fbschemas.run_stop_6s4t.RunStop import RunStop
@@ -147,3 +148,14 @@ def get_consumer_lag(consumer: KafkaConsumer) -> dict[int, int]:
         lags[tp.partition] = end_offset - current
 
     return lags
+
+
+def create_valkey_client(valkey_host: str, valkey_port: int, decode_responses: bool = True) -> "redis.Redis":
+    """
+    Create a Valkey client that decodes responses as text.
+    :param valkey_host: The host of the Valkey server.
+    :param valkey_port: The port of the Valkey server.
+    :param decode_responses: Whether to decode responses as text.
+    :return: A Valkey client instance.
+    """
+    return redis.Redis(host=valkey_host, port=valkey_port, decode_responses=decode_responses)
