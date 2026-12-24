@@ -9,6 +9,9 @@ Mantid data reduction loop.
 
 import logging
 import os
+import signal
+import threading
+from types import FrameType
 from typing import Any
 
 import redis
@@ -34,6 +37,19 @@ POLL_TIMEOUT_MS = int(os.environ.get("RUN_MONITOR_POLL_TIMEOUT_MS", "1000"))
 RUNINFO_TOPIC = f"{INSTRUMENT}_runInfo"
 CURRENT_RUN_KEY = current_run_key(INSTRUMENT)
 CURRENT_RUN_SNAPSHOT_KEY = current_run_snapshot_key(INSTRUMENT)
+
+shutdown_event = threading.Event()
+
+
+def _shutdown(signum: int, frame: FrameType | None) -> None:
+    """
+    Set the shutdown flag in response to an operating system signal.
+    :param signum: The signal number.
+    :param frame: The current stack frame, if available.
+    :return: None.
+    """
+    logger.info("Signal %s received, initiating graceful Run Monitor shutdown…", signum)
+    shutdown_event.set()
 
 
 logger = logging.getLogger(f"internal_run_monitor_{INSTRUMENT}")
@@ -213,6 +229,9 @@ def main() -> None:  # noqa: PLR0912, C901
     :return: None.
     """
     logger.info("Starting Run Monitor for %s on topic %s", INSTRUMENT, RUNINFO_TOPIC)
+    shutdown_event.clear()
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     valkey_client = _get_valkey_client()
 
     current_run_name = None
@@ -226,7 +245,7 @@ def main() -> None:  # noqa: PLR0912, C901
                 current_start_time = latest_start.StartTime()
 
         consumer = _configure_consumer()
-        while True:
+        while not shutdown_event.is_set():
             records = consumer.poll(timeout_ms=POLL_TIMEOUT_MS)
             for partition_records in records.values():
                 for message in partition_records:

@@ -13,7 +13,6 @@ import signal
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from types import FrameType
 from typing import Any
 
@@ -32,10 +31,7 @@ from streaming_data_types.fbschemas.isis_event_info_is84.ISISData import ISISDat
 from streaming_data_types.fbschemas.isis_event_info_is84.RunState import RunState
 from streaming_data_types.utils import get_schema
 
-from live_data_processor.exceptions import OffsetNotFoundError, RunSnapshotUnavailableError
 from live_data_processor.kafka_io import (
-    datetime_from_record_timestamp,
-    get_consumer_lag,
     seek_event_consumer_to_runstart,
     setup_event_consumer,
 )
@@ -43,11 +39,18 @@ from live_data_processor.loggers import VALKEY_CLIENT, capture_and_tee, setup_lo
 from live_data_processor.run_snapshot import (
     RunSnapshot,
     load_newer_run_snapshot,
-    load_run_snapshot,
 )
 from live_data_processor.scripts import (
     get_initial_reduction_function,
     refresh_reduction_function,
+)
+from live_data_processor.state_machine import (
+    DEFAULT_IDLE_TIMEOUT_SECONDS,
+    DEFAULT_LOG_COOLDOWN,
+    DEFAULT_POLL_TIMEOUT_MS,
+    DEFAULT_REALTIME_LAG_THRESHOLD,
+    EpicsCursor,
+    ReductionContext,
 )
 from live_data_processor.workspaces import initialize_instrument_workspace
 
@@ -68,6 +71,8 @@ KAFKA_PORT: int = int(os.environ.get("KAFKA_PORT", "31092"))
 SCRIPT_UPDATE_INTERVAL: float = float(os.environ.get("SCRIPT_REFRESH_TIME", "30"))
 SCRIPT_EXECUTION_INTERVAL: float = float(os.environ.get("SCRIPT_RUN_INTERVAL", str(300)))
 RUN_CHECK_INTERVAL: float = float(os.environ.get("RUN_CHECK_INTERVAL", "3"))
+IDLE_TIMEOUT_SECONDS: float = float(os.environ.get("IDLE_TIMEOUT_SECONDS", str(DEFAULT_IDLE_TIMEOUT_SECONDS)))
+POLL_TIMEOUT_MS: int = int(os.environ.get("EVENTS_POLL_TIMEOUT_MS", str(DEFAULT_POLL_TIMEOUT_MS)))
 LIVE_WS_NAME: str = os.environ.get("LIVE_WS", "lives")
 GITHUB_API_TOKEN: str = os.environ.get("GITHUB_API_TOKEN", "shh")
 
@@ -94,12 +99,8 @@ UNIX_TO_MANTID_OFFSET_NS = int(EPOCH_DIFFERENCE.total_seconds() * 1e9)
 
 shutdown_event = threading.Event()
 
-
-LAST_LOG_TIME = 0.0
-LOG_COOLDOWN = 30.0
-CATCHUP_START_TIME = time.time()  # Start timing as soon as the script begins
-IS_CATCHING_UP = True  # Assume we start in a catch-up state
-REALTIME_LAG_THRESHOLD = 1.5
+LOG_COOLDOWN = DEFAULT_LOG_COOLDOWN
+REALTIME_LAG_THRESHOLD = DEFAULT_REALTIME_LAG_THRESHOLD
 
 
 def extract_isis_proton_charge(events: EventMessage) -> float | None:
@@ -158,20 +159,6 @@ def integrate_proton_charge(ws: Any) -> None:
     run = ws.getRun()
     if run.hasProperty("proton_charge"):
         run.integrateProtonCharge()
-
-
-@dataclass
-class EpicsCursor:
-    """
-    Track progress through the Valkey EPICS stream for the active run.
-
-    Stored as a mutable object rather than a plain string so the stream position
-    persists across partial failures: if applying a batch of EPICS entries fails
-    midway, ``last_id`` still points to the last entry that succeeded and the next
-    reduction cycle resumes without replaying already-applied logs.
-    """
-
-    last_id: str = "0-0"
 
 
 def parse_latest_epics_entry(raw_entry: str) -> tuple[str | None, datetime.datetime | None]:
@@ -297,47 +284,27 @@ def get_event_temporal_lag(events: EventMessage) -> float:
     return (current_time_ns - event_time_ns) / 1e9
 
 
-def process_events(events: EventMessage) -> None:
+def process_events(events: EventMessage) -> float | None:
     """
     Append neutron events and their pulse times to the live workspace.
     :param events: The decoded Kafka event message.
-    :return: None.
+    :return: Temporal lag in seconds if neutron events were appended, else None.
     """
-    global LAST_LOG_TIME, IS_CATCHING_UP  # noqa: PLW0603
-
     raw_pulse_time_ns = events.PulseTime()
     pulse_time = DateAndTime(raw_pulse_time_ns - UNIX_TO_MANTID_OFFSET_NS)
     ws = mtd[LIVE_WS_NAME]
     record_proton_charge(ws, pulse_time, events)
 
     times_of_flight = events.TimeOfFlightAsNumpy()
-
     if len(times_of_flight) == 0:
-        return
+        return None
 
-    now = time.time()
-    event_time_seconds = raw_pulse_time_ns / 1e9
-    current_lag = now - event_time_seconds
-
-    # --- Catch-up Tracking Logic ---
-    if IS_CATCHING_UP and current_lag <= REALTIME_LAG_THRESHOLD:
-        # We were catching up, but now we are within 1.5 seconds of real-time
-        total_catchup_duration = now - CATCHUP_START_TIME
-        external_logger.info(f"*** Time taken to catch up was: {total_catchup_duration:.2f}s ***")
-        IS_CATCHING_UP = False
-
-        # Standard throttled logging so you can still see progress
-    if now - LAST_LOG_TIME > LOG_COOLDOWN:
-        if current_lag > REALTIME_LAG_THRESHOLD:
-            external_logger.info(f"Processing historical data: currently {current_lag:.1f}s behind real-time")
-        else:
-            # Subtle heartbeat so you know it's still alive
-            external_logger.info("Operating in real-time.")
-        LAST_LOG_TIME = now
     detector_ids = events.DetectorIdAsNumpy()
     for detector_id, tof in zip(detector_ids, times_of_flight, strict=False):
         spectra = ws.getSpectrum(int(detector_id))
         spectra.addEventQuickly(tof / 1000.0, pulse_time)
+
+    return time.time() - (raw_pulse_time_ns / 1e9)
 
 
 def _shutdown(signum: int, frame: FrameType | None) -> None:
@@ -351,50 +318,47 @@ def _shutdown(signum: int, frame: FrameType | None) -> None:
     shutdown_event.set()
 
 
-def initialize_run(
-    events_consumer: KafkaConsumer,
-    run_snapshot: RunSnapshot | None = None,
-) -> RunSnapshot:
-    """
-    Initialize a run from a Valkey run snapshot, prepare the workspace, and seek the event consumer.
-
-    This uses the provided run_snapshot or loads the latest snapshot published to Valkey
-    by the run monitor. It initializes the Mantid workspace for the instrument and
-    seeks the events consumer to the run start timestamp.
-
-    :param events_consumer: Kafka consumer subscribed to the <instrument>_events topic.
-    :param run_snapshot: Optional RunSnapshot to use; if None, the latest will be loaded from Valkey.
-    :return: The RunSnapshot that was resolved and used to initialize the run.
-    :raises RunSnapshotUnavailableError: If no valid RunSnapshot is available in Valkey.
-    """
-    global CATCHUP_START_TIME, IS_CATCHING_UP  # noqa: PLW0603
-
-    if run_snapshot is None:
-        external_logger.info("Looking up latest run snapshot from Valkey...")
-        run_snapshot = load_run_snapshot(VALKEY_CLIENT, INSTRUMENT)
-        if run_snapshot is None:
-            raise RunSnapshotUnavailableError(f"No valid run snapshot found in Valkey for {INSTRUMENT}")
-
-    run_start_str = datetime_from_record_timestamp(run_snapshot.start_time_ms)
-    external_logger.info("Initializing run %s (started at %s)", run_snapshot.run_name, run_start_str)
-
-    initialize_instrument_workspace(INSTRUMENT, LIVE_WS_NAME, run_snapshot)
-    seek_event_consumer_to_runstart(INSTRUMENT, run_snapshot, events_consumer)
-    CATCHUP_START_TIME = time.time()
-    IS_CATCHING_UP = True
-    return run_snapshot
-
-
-def process_message(message: Any) -> None:
+def process_message(message: Any) -> float | None:
     """
     Decode an event record and append its neutron events to the workspace.
     :param message: The Kafka record. Payloads without the ev42 identifier are ignored.
-    :return: None.
+    :return: Temporal lag in seconds if neutron events were processed, else None.
     """
     schema = get_schema(message.value)
     if schema == "ev42":
         events = EventMessage.GetRootAsEventMessage(message.value, 0)
-        process_events(events)
+        return process_events(events)
+    return None
+
+
+def execute_reduction(
+    reduction_function: Callable[[], None],
+    epics_cursor: EpicsCursor,
+    run_start_dt: datetime.datetime,
+) -> None:
+    """
+    Load EPICS logs, integrate proton charge, clean workspace history, and execute the reduction script.
+    :param reduction_function: The live reduction script callable.
+    :param epics_cursor: Mutable EPICS stream cursor for the active run.
+    :param run_start_dt: UTC datetime of the current run start.
+    :return: None.
+    """
+    ws = mtd[LIVE_WS_NAME]
+    load_epics_logs(ws, epics_cursor, run_start_dt)
+    integrate_proton_charge(ws)
+    RemoveWorkspaceHistory(ws)
+    external_logger.info("%s workspace has %s number of events", LIVE_WS_NAME, ws.getNumberEvents())
+    external_logger.info("Executing reduction script")
+    with capture_and_tee(external_logger):
+        reduction_function()
+    external_logger.info("Reduction script executed")
+
+
+def get_live_workspace_event_count() -> int | None:
+    """Return the current neutron event count in the live Mantid workspace, if present."""
+    if LIVE_WS_NAME not in mtd:
+        return None
+    return int(mtd[LIVE_WS_NAME].getNumberEvents())
 
 
 def find_new_run_start(current_run: RunSnapshot) -> RunSnapshot | None:
@@ -406,113 +370,52 @@ def find_new_run_start(current_run: RunSnapshot) -> RunSnapshot | None:
     return load_newer_run_snapshot(VALKEY_CLIENT, INSTRUMENT, current_run)
 
 
-def start_live_reduction(events_consumer: KafkaConsumer) -> None:  # noqa: PLR0915
+def build_reduction_context(events_consumer: KafkaConsumer) -> ReductionContext:
     """
-    Initialize the workspace and process events for successive instrument runs.
+    Wire a ReductionContext with the live Mantid, Kafka, script, and Valkey dependencies.
+    :param events_consumer: The subscribed Kafka consumer for the instrument's event topic.
+    :return: Configured ReductionContext ready to run.
+    """
+    return ReductionContext(
+        instrument=INSTRUMENT,
+        events_consumer=events_consumer,
+        valkey_client=VALKEY_CLIENT,
+        initialize_workspace=lambda run_snapshot: initialize_instrument_workspace(
+            INSTRUMENT,
+            LIVE_WS_NAME,
+            run_snapshot,
+        ),
+        seek_consumer=lambda run_snapshot: seek_event_consumer_to_runstart(
+            INSTRUMENT,
+            run_snapshot,
+            events_consumer,
+        ),
+        process_message=process_message,
+        execute_reduction=execute_reduction,
+        get_initial_reduction_function=get_initial_reduction_function,
+        refresh_reduction_function=refresh_reduction_function,
+        get_event_count=get_live_workspace_event_count,
+        external_logger=external_logger,
+        internal_logger=internal_logger,
+        shutdown_event=shutdown_event,
+        run_check_interval=RUN_CHECK_INTERVAL,
+        script_update_interval=SCRIPT_UPDATE_INTERVAL,
+        script_execution_interval=SCRIPT_EXECUTION_INTERVAL,
+        poll_timeout_ms=POLL_TIMEOUT_MS,
+        realtime_lag_threshold=REALTIME_LAG_THRESHOLD,
+        idle_timeout_seconds=IDLE_TIMEOUT_SECONDS,
+        log_cooldown=LOG_COOLDOWN,
+    )
 
-    Reads run metadata from Valkey snapshots published by the run monitor and
-    loads EPICS time-series logs from Valkey before invoking the reduction script.
 
+def start_live_reduction(events_consumer: KafkaConsumer) -> None:
+    """
+    Run the Valkey-driven state machine for successive instrument runs.
     :param events_consumer: The Kafka consumer for the instrument's event topic.
     :return: None.
     """
-    current_run: RunSnapshot | None = None
-    reduction_function: Callable[[], None] = get_initial_reduction_function(INSTRUMENT)
-
-    while True:
-        try:
-            current_run = initialize_run(
-                events_consumer,
-                current_run,
-            )
-        except (RunSnapshotUnavailableError, OffsetNotFoundError) as ex:
-            external_logger.warning("No run could be found. Retrying in %s seconds...", RUN_CHECK_INTERVAL)
-            internal_logger.warning("Could not initialize run: %s. Retrying in %s seconds...", ex, RUN_CHECK_INTERVAL)
-            time.sleep(RUN_CHECK_INTERVAL)
-            continue
-
-        # Delete previous run's EPICS stream data from Valkey cache if we are using file/Valkey-based logging
-        epics_stream_key = f"instrument:{INSTRUMENT}:epics_stream"
-        VALKEY_CLIENT.delete(epics_stream_key)
-        internal_logger.info("Cleared Valkey EPICS stream: %s", epics_stream_key)
-
-        external_logger.info(
-            "Run began at %s",
-            datetime_from_record_timestamp(current_run.start_time_ms),
-        )
-        internal_logger.info(
-            "Starting live data reduction loop, script will execute every %s seconds", SCRIPT_EXECUTION_INTERVAL
-        )
-
-        # Reset per-run timers
-        script_last_checked_time = datetime.datetime.now(tz=datetime.UTC)
-        script_last_executed_time = datetime.datetime.now(tz=datetime.UTC)
-        run_last_checked_time = datetime.datetime.now(tz=datetime.UTC)
-        first_reduction_due = script_last_executed_time + datetime.timedelta(seconds=SCRIPT_EXECUTION_INTERVAL)
-        external_logger.info(
-            "First reduction expected around %s UTC (%.0f seconds after initialization), on the next event",
-            first_reduction_due.strftime("%Y-%m-%d %H:%M:%S"),
-            SCRIPT_EXECUTION_INTERVAL,
-        )
-
-        next_run: RunSnapshot | None = None
-        pending_run: RunSnapshot | None = None
-        run_start_dt = datetime.datetime.fromtimestamp(current_run.start_time_ms / 1000.0, tz=datetime.UTC)
-        epics_cursor = EpicsCursor()
-
-        # Consume events until we detect a new run, then break to reinitialize.
-        for message in events_consumer:
-            now = datetime.datetime.now(tz=datetime.UTC)
-            if pending_run is None and (now - run_last_checked_time).total_seconds() > RUN_CHECK_INTERVAL:
-                run_last_checked_time = now
-                pending_run = find_new_run_start(current_run)
-
-            # Use the same Kafka record timestamp as the seek for the next run.
-            if pending_run is not None and message.timestamp >= pending_run.start_time_ms:
-                next_run = pending_run
-                external_logger.info(
-                    "New run detected: %s started at %s",
-                    next_run.run_name,
-                    datetime_from_record_timestamp(next_run.start_time_ms),
-                )
-                break
-
-            process_message(message)
-            # Optional: Log lag every 100000 messages to avoid spamming the broker
-            if message.offset % 100000 == 0:
-                lags = get_consumer_lag(events_consumer)
-                total_lag = sum(lags.values())
-                internal_logger.info(f"Current Kafka Lag: {total_lag} messages")
-
-            now = datetime.datetime.now(tz=datetime.UTC)
-
-            # Refresh reduction function
-            if (now - script_last_checked_time).total_seconds() > SCRIPT_UPDATE_INTERVAL:
-                reduction_function = refresh_reduction_function(reduction_function, INSTRUMENT)
-                script_last_checked_time = now
-
-            # Execute reduction function periodically
-            if (now - script_last_executed_time).total_seconds() > SCRIPT_EXECUTION_INTERVAL:
-                try:
-                    ws = mtd[LIVE_WS_NAME]
-                    load_epics_logs(ws, epics_cursor, run_start_dt)
-                    integrate_proton_charge(ws)
-                    RemoveWorkspaceHistory(ws)
-                    external_logger.info("%s workspace has %s number of events", LIVE_WS_NAME, ws.getNumberEvents())
-                    external_logger.info("Executing reduction script")
-                    with capture_and_tee(external_logger):
-                        reduction_function()
-                    external_logger.info("Reduction script executed")
-                except Exception as exc:
-                    external_logger.warning("Error occurred in reduction", exc_info=exc)
-                finally:
-                    script_last_executed_time = datetime.datetime.now(tz=datetime.UTC)
-                    external_logger.info(
-                        "Script will execute again in %s seconds",
-                        SCRIPT_EXECUTION_INTERVAL,
-                    )
-
-        current_run = next_run
+    context = build_reduction_context(events_consumer)
+    context.run()
 
 
 def main() -> None:

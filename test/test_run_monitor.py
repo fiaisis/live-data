@@ -197,3 +197,33 @@ def test_monitor_publishes_new_run_without_reverting_startup_snapshot(replay_old
     assert summary_names == ["MERLIN-002", "MERLIN-003"]
     assert snapshot_names == ["MERLIN-002", "MERLIN-003"]
     consumer.commit.assert_called_once()
+
+
+def test_run_monitor_graceful_shutdown_commits_batch_and_closes_consumer():
+    """Verify SIGTERM/shutdown_event finishes the active batch, commits, and closes consumer."""
+    latest = _make_run_start("MERLIN-004", 4000)
+    record = MagicMock(value=latest)
+    consumer = MagicMock()
+
+    def poll_and_signal(timeout_ms: int):
+        run_monitor._shutdown(15, None)
+        return {None: [record]}
+
+    consumer.poll.side_effect = poll_and_signal
+    client, _pipe = _make_redis_client()
+
+    with (
+        patch.object(run_monitor, "_discover_latest_run_start", return_value=None),
+        patch.object(run_monitor, "_get_valkey_client", return_value=client),
+        patch.object(run_monitor, "KafkaConsumer", return_value=consumer),
+        patch.object(run_monitor, "_is_run_start_message", return_value=True),
+        patch.object(
+            run_monitor.RunStart,
+            "GetRootAsRunStart",
+            side_effect=lambda value, _: value,
+        ),
+    ):
+        run_monitor.main()
+
+    consumer.commit.assert_called_once()
+    consumer.close.assert_called_once()
