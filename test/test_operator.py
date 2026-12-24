@@ -93,11 +93,27 @@ def test_setup_deployment(mock_ceph_pv, mock_ceph_pvc, mock_arch_pv, mock_arch_p
     container = deployment.spec.template.spec.containers[0]
     assert container.name == "livedataprocessor-MERLIN"
     assert container.command == ["python", "main.py"]
+    assert container.resources.requests == {"memory": "32Gi"}
+    assert container.resources.limits == {"memory": "128Gi"}
+    assert [m.name for m in container.volume_mounts] == ["ceph-mount", "archive-mount"]
 
     env_vars = {e.name: e.value for e in container.env}
     assert env_vars["INSTRUMENT"] == "MERLIN"
 
+    epics_streamer = deployment.spec.template.spec.containers[1]
+    assert epics_streamer.name == "epics-streamer-MERLIN"
+    assert epics_streamer.command == ["python", "epics_streamer.py"]
+    assert epics_streamer.resources.requests == {"memory": "256Mi"}
+    assert epics_streamer.resources.limits == {"memory": "512Mi"}
+    assert not epics_streamer.volume_mounts
+
     run_monitor = deployment.spec.template.spec.containers[2]
-    assert {e.name: e.value for e in run_monitor.env}[
-        "RUN_MONITOR_GROUP"
-    ] == "MERLIN_run_monitor_processor-uid"
+    assert run_monitor.name == "run-monitor-MERLIN"
+    assert run_monitor.command == ["python", "run_monitor.py"]
+    assert run_monitor.resources.requests == {"memory": "256Mi"}
+    assert run_monitor.resources.limits == {"memory": "512Mi"}
+    assert not run_monitor.volume_mounts
+    run_monitor_env = {e.name: e.value for e in run_monitor.env}
+    assert run_monitor_env["RUN_MONITOR_GROUP"] == "MERLIN_run_monitor_processor-uid"
+    assert "GITHUB_API_TOKEN" not in run_monitor_env
+    assert "FIA_API_URL" not in run_monitor_env
