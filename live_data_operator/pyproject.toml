@@ -13,7 +13,7 @@ dependencies = [
 [project.optional-dependencies]
 formatting = [
     "ruff==0.5.4",
-    "mypy==1.11.0",
+    "ty==1.5.0",
     "live-data-operator[test]",
     "types-requests==2.32.0.20240712",
     "types-urllib3==1.26.25.14",
@@ -71,6 +71,7 @@ select = [
     "PERF", # Perflint - Flag performance antipatterns
     "RUF", # Ruff specific rules
     "D", # pydocstyle - Docstring style checking
+    "ANN", # flake8-annotations - Enforce type annotations
 ]
 ignore = [
     "S101", # flake8-bandit - Use of assert (all over pytest tests)
@@ -80,6 +81,9 @@ ignore = [
     "TCH002", # Conflicts with pydantic
     "TCH001", # Conflicts with pydantic
     "D104", "D203", "D205", "D211", "D212", "D400", "D415", # Match run-detection docstring rules
+    "ANN101", # Missing type annotation for self in method (deprecated in newer ruff)
+    "ANN102", # Missing type annotation for cls in classmethod (deprecated in newer ruff)
+    "ANN401", # Allow explicit typing.Any (matches mypy --strict)
 ]
 
 [tool.ruff.lint.pylint]
@@ -87,3 +91,12 @@ max-args = 10
 
 [tool.pytest.ini_options]
 required_plugins = "pytest-env"
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+missing-type-argument = "error"
+unsound-assignment = "error"
+unsound-return = "error"
+
+[tool.ty.analysis]
+strict-equality-semantics = true

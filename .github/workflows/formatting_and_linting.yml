@@ -58,6 +58,6 @@ jobs:
           git commit -m "Formatting and linting commit" || true
           git push
 
-      - name: Run mypy
+      - name: Run ty
         run: |
-          mypy --strict live_data_operator
+          ty check --project live_data_operator
