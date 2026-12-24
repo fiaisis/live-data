@@ -11,3 +11,7 @@ class SampleLogError(RuntimeError):
 
 class OffsetNotFoundError(RuntimeError):
     """Raised when the offset is not found."""
+
+
+class RunSnapshotUnavailableError(RuntimeError):
+    """Raised when no valid run snapshot is available in Valkey."""

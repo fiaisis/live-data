@@ -140,3 +140,35 @@ def test_dehex_and_decompress_without_null_terminator():
     value = zlib.compress(expected).hex().encode()
 
     assert dehex_and_decompress(value) == expected
+
+
+@patch("live_data_processor.epics_streamer.init_pvs")
+def test_main_graceful_shutdown_stops_pvs_and_drains_queue(
+    mock_init_pvs, valkey_client_mock
+):
+    """Verify SIGTERM stops PV monitors and drains queued samples into Valkey."""
+    import queue
+
+    from live_data_processor import epics_streamer
+
+    pv_mock = MagicMock()
+    mock_init_pvs.return_value = {"pv1": pv_mock}
+    real_queue: queue.Queue = queue.Queue()
+    real_queue.put(("QueuedBlock", 99.0, 1700000000000000000))
+
+    def init_and_signal(event_queue, wait_timeout=1.0):
+        epics_streamer._shutdown(15, None)
+        return {"pv1": pv_mock}
+
+    mock_init_pvs.side_effect = init_and_signal
+
+    with patch(
+        "live_data_processor.epics_streamer.queue.Queue", return_value=real_queue
+    ):
+        main()
+
+    pv_mock.clear_callbacks.assert_called_once()
+    pv_mock.disconnect.assert_called_once()
+    pipe = valkey_client_mock.pipeline.return_value.__enter__.return_value
+    pipe.xadd.assert_called_once()
+    assert pipe.xadd.call_args.args[1]["block_name"] == "QueuedBlock"

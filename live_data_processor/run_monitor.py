@@ -7,9 +7,11 @@ isolated so that Kafka consumer network handling does not run inside the main
 Mantid data reduction loop.
 """
 
-import json
 import logging
 import os
+import signal
+import threading
+from types import FrameType
 from typing import Any
 
 import redis
@@ -18,6 +20,11 @@ from streaming_data_types.fbschemas.run_start_pl72.RunStart import RunStart
 from streaming_data_types.utils import get_schema
 
 from live_data_processor.kafka_io import datetime_from_record_timestamp, find_latest_run_start
+from live_data_processor.run_snapshot import (
+    RunSnapshot,
+    current_run_key,
+    current_run_snapshot_key,
+)
 
 INSTRUMENT = os.environ.get("INSTRUMENT", os.environ.get("INSTRUMENT_NAME", "MERLIN")).upper()
 VALKEY_HOST = os.environ.get("VALKEY_HOST", "localhost")
@@ -28,7 +35,21 @@ RUN_MONITOR_GROUP = os.environ.get("RUN_MONITOR_GROUP", f"{INSTRUMENT}_run_monit
 POLL_TIMEOUT_MS = int(os.environ.get("RUN_MONITOR_POLL_TIMEOUT_MS", "1000"))
 
 RUNINFO_TOPIC = f"{INSTRUMENT}_runInfo"
-CURRENT_RUN_KEY = f"instrument:{INSTRUMENT}:current_run"
+CURRENT_RUN_KEY = current_run_key(INSTRUMENT)
+CURRENT_RUN_SNAPSHOT_KEY = current_run_snapshot_key(INSTRUMENT)
+
+shutdown_event = threading.Event()
+
+
+def _shutdown(signum: int, frame: FrameType | None) -> None:
+    """
+    Set the shutdown flag in response to an operating system signal.
+    :param signum: The signal number.
+    :param frame: The current stack frame, if available.
+    :return: None.
+    """
+    logger.info("Signal %s received, initiating graceful Run Monitor shutdown…", signum)
+    shutdown_event.set()
 
 
 logger = logging.getLogger(f"internal_run_monitor_{INSTRUMENT}")
@@ -66,24 +87,52 @@ def extract_run_name(run_start: RunStart | None) -> str | None:
     return str(decoded_name)
 
 
-def _build_payload(run_start: RunStart) -> dict[str, Any]:
+def _extract_detector_spectrum_map(run_start: RunStart) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
     """
-    Build the current-run summary for Valkey.
+    Extract detector IDs and spectrum numbers from a Kafka RunStart record.
     :param run_start: The decoded Kafka RunStart record.
-    :return: A dictionary with the run name, UTC start time, and available optional metadata.
+    :return: Tuple of (detector_ids, spectra), or None if missing or mismatched.
     """
-    payload: dict[str, Any] = {
-        "run_name": extract_run_name(run_start),
-        "start_timestamp": datetime_from_record_timestamp(run_start.StartTime()),
-    }
+    det_spec_map = run_start.DetectorSpectrumMap()
+    if det_spec_map is None:
+        return None
+    raw_detector_ids = det_spec_map.DetectorIdAsNumpy()
+    raw_spectra = det_spec_map.SpectrumAsNumpy()
+    detector_ids = tuple(int(v) for v in raw_detector_ids.tolist())
+    spectra = tuple(int(v) for v in raw_spectra.tolist())
+    if not detector_ids or len(detector_ids) != len(spectra):
+        return None
+    return detector_ids, spectra
 
+
+def _build_snapshot(run_start: RunStart) -> RunSnapshot | None:
+    """
+    Build a complete Valkey run snapshot from a Kafka RunStart record.
+    :param run_start: The decoded Kafka RunStart record.
+    :return: A RunSnapshot ready for publication, or None if required fields are missing.
+    """
+    run_name = extract_run_name(run_start)
+    start_time_ms = int(run_start.StartTime())
+    det_spec = _extract_detector_spectrum_map(run_start)
+    if not run_name or start_time_ms <= 0 or det_spec is None:
+        return None
+
+    detector_ids, spectra = det_spec
+    metadata: dict[str, str] = {}
     for attribute in ("RunNumber", "RunTitle", "SampleName", "InstrumentName"):
         if hasattr(run_start, attribute):
             value = getattr(run_start, attribute)()
             if value is not None:
-                payload[attribute[0].lower() + attribute[1:]] = _decode_value(value)
+                metadata[attribute[0].lower() + attribute[1:]] = _decode_value(value)
 
-    return payload
+    return RunSnapshot(
+        run_name=run_name,
+        start_time_ms=start_time_ms,
+        start_timestamp=datetime_from_record_timestamp(start_time_ms),
+        detector_ids=detector_ids,
+        spectra=spectra,
+        metadata=metadata,
+    )
 
 
 def _get_valkey_client() -> redis.Redis:
@@ -104,17 +153,32 @@ def _get_base_kafka_config() -> dict[str, object]:
     }
 
 
-def _publish_run_state(valkey_client: redis.Redis, run_start: RunStart) -> None:
+def _publish_run_state(valkey_client: redis.Redis, run_start: RunStart) -> bool:
     """
-    Publish the current-run summary as JSON.
+    Publish the current-run summary and full workspace snapshot atomically to Valkey.
     :param valkey_client: The Valkey connection.
     :param run_start: The decoded RunStart record to publish.
-    :return: None.
+    :return: True if the snapshot was valid and published, False otherwise.
     """
-    payload = _build_payload(run_start)
-    json_payload = json.dumps(payload, ensure_ascii=False)
-    logger.info("Publishing run state to %s: %s", CURRENT_RUN_KEY, payload)
-    valkey_client.set(CURRENT_RUN_KEY, json_payload)
+    snapshot = _build_snapshot(run_start)
+    if snapshot is None:
+        logger.warning("Skipping incomplete RunStart record (missing run name, start time, or detector map)")
+        return False
+
+    summary_json = snapshot.to_summary_json()
+    snapshot_json = snapshot.to_snapshot_json()
+    logger.info(
+        "Publishing run state to %s and %s: %s (%d detector mappings)",
+        CURRENT_RUN_KEY,
+        CURRENT_RUN_SNAPSHOT_KEY,
+        snapshot.to_summary_dict(),
+        len(snapshot.detector_ids),
+    )
+    with valkey_client.pipeline(transaction=True) as pipe:
+        pipe.set(CURRENT_RUN_KEY, summary_json)
+        pipe.set(CURRENT_RUN_SNAPSHOT_KEY, snapshot_json)
+        pipe.execute()
+    return True
 
 
 def _discover_latest_run_start() -> RunStart | None:
@@ -165,6 +229,9 @@ def main() -> None:  # noqa: PLR0912, C901
     :return: None.
     """
     logger.info("Starting Run Monitor for %s on topic %s", INSTRUMENT, RUNINFO_TOPIC)
+    shutdown_event.clear()
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     valkey_client = _get_valkey_client()
 
     current_run_name = None
@@ -174,12 +241,11 @@ def main() -> None:  # noqa: PLR0912, C901
         latest_start = _discover_latest_run_start()
         if latest_start is not None:
             current_run_name = extract_run_name(latest_start)
-            if current_run_name is not None:
-                _publish_run_state(valkey_client, latest_start)
+            if current_run_name is not None and _publish_run_state(valkey_client, latest_start):
                 current_start_time = latest_start.StartTime()
 
         consumer = _configure_consumer()
-        while True:
+        while not shutdown_event.is_set():
             records = consumer.poll(timeout_ms=POLL_TIMEOUT_MS)
             for partition_records in records.values():
                 for message in partition_records:
@@ -192,9 +258,9 @@ def main() -> None:  # noqa: PLR0912, C901
                     if run_name is None or (current_start_time is not None and start_time <= current_start_time):
                         continue
 
-                    _publish_run_state(valkey_client, run_start)
-                    current_start_time = start_time
-                    logger.info("Detected new run %s", run_name)
+                    if _publish_run_state(valkey_client, run_start):
+                        current_start_time = start_time
+                        logger.info("Detected new run %s", run_name)
 
             if records:
                 consumer.commit()

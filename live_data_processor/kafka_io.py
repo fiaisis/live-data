@@ -16,6 +16,7 @@ from streaming_data_types.fbschemas.run_start_pl72.RunStart import RunStart
 from streaming_data_types.fbschemas.run_stop_6s4t.RunStop import RunStop
 
 from live_data_processor.exceptions import OffsetNotFoundError, TopicIncompleteError
+from live_data_processor.run_snapshot import RunSnapshot
 
 INSTRUMENT = os.environ.get("INSTRUMENT", os.environ.get("INSTRUMENT_NAME", "Unknown Instrument")).upper()
 internal_logger = logging.getLogger(f"internal_{INSTRUMENT}")
@@ -80,18 +81,18 @@ def find_latest_run_start(runinfo_consumer: KafkaConsumer, instrument: str) -> R
 
 def seek_event_consumer_to_runstart(
     instrument: str,
-    run_start: RunStart,
+    run_snapshot: RunSnapshot,
     events_consumer: KafkaConsumer,
 ) -> None:
     """
     Seek the event consumer to the first Kafka record at or after the run start.
     :param instrument: The instrument whose event topic is consumed.
-    :param run_start: The Kafka record that provides the run start time.
+    :param run_snapshot: The Valkey run snapshot that provides the run start time.
     :param events_consumer: The Kafka consumer to reposition.
     :return: None.
     :raises OffsetNotFoundError: If Kafka has no event offset for that time.
     """
-    run_start_ms = run_start.StartTime()
+    run_start_ms = run_snapshot.start_time_ms
     timestamp = datetime_from_record_timestamp(run_start_ms)
     external_logger.info("Seeking event consumer to run start: %s", timestamp)
     topics = [f"{instrument}_events"]
@@ -109,20 +110,19 @@ def seek_event_consumer_to_runstart(
         events_consumer.seek(tp, offset_info.offset)
 
 
-def setup_consumers(
+def setup_event_consumer(
     instrument: str,
     kafka_config: dict[str, Any],
-) -> tuple[KafkaConsumer, KafkaConsumer]:
+) -> KafkaConsumer:
     """
-    Create the consumers for the instrument's event and run-info topics.
-    :param instrument: The instrument whose topics are consumed.
-    :param kafka_config: The configuration shared by both consumers.
-    :return: The event consumer followed by the run-info consumer.
+    Create and subscribe the Kafka consumer for the instrument's neutron event topic.
+    :param instrument: The instrument whose event topic is consumed.
+    :param kafka_config: The Kafka consumer configuration.
+    :return: The subscribed event KafkaConsumer.
     """
     events_consumer = KafkaConsumer(**kafka_config)
-    runinfo_consumer = KafkaConsumer(f"{instrument}_runInfo", consumer_timeout_ms=10000, **kafka_config)
     events_consumer.subscribe([f"{instrument}_events"])
-    return events_consumer, runinfo_consumer
+    return events_consumer
 
 
 def get_consumer_lag(consumer: KafkaConsumer) -> dict[int, int]:

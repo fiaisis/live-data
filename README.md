@@ -61,6 +61,8 @@ Required/used environment variables:
 - SCRIPT_REFRESH_TIME: Seconds between checks for script updates. Default: 30
 - SCRIPT_RUN_INTERVAL: Seconds between script executions. Default: 300 (5 minutes)
 - RUN_CHECK_INTERVAL: Seconds between checks for run rollover. Default: 3
+- IDLE_TIMEOUT_SECONDS: Seconds without events before transitioning to `idle`. Default: 30
+- EVENTS_POLL_TIMEOUT_MS: Kafka poll timeout in milliseconds. Default: 1000
 - OUTPUT_DIR: Output directory inside the container/environment. Default: /output
 - FIA_API_URL: Base URL for the FIA API to fetch the live script. Default: https://dev.reduce.isis.cclrc.ac.uk/api
 - GITHUB_API_TOKEN: Token if your reduction scripts or dependencies need GitHub access. Default: shh
@@ -69,15 +71,62 @@ Run:
 
 - python live_data_processor/main.py
 - python live_data_processor/run_monitor.py
-  - The run monitor publishes current run state to Valkey at instrument:<INSTRUMENT>:current_run.
+  - The run monitor is the sole reader of `<INSTRUMENT>_runInfo` and atomically publishes run metadata to Valkey at
+    `instrument:<INSTRUMENT>:current_run` (summary) and `instrument:<INSTRUMENT>:current_run_snapshot` (full workspace
+    initialization snapshot including the detector-to-spectrum map).
+- python live_data_processor/epics_streamer.py
+  - Streams EPICS sample-environment updates to Valkey at `instrument:<INSTRUMENT>:epics_stream` and
+    `instrument:<INSTRUMENT>:epics_latest`.
+
+### Processor State Machine
+
+`live_data_processor/main.py` runs a Valkey-driven state machine (`live_data_processor/state_machine.py`) and publishes
+its live status JSON (state, active run name/title/start time, lag, event count, last reduction time, and optional
+detail) to Valkey at `instrument:<INSTRUMENT>:processor_state`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> waiting_for_run
+    waiting_for_run --> initializing_workspace : valid RunSnapshot in Valkey
+    initializing_workspace --> catching_up : workspace ready & consumer sought
+    initializing_workspace --> waiting_for_run : OffsetNotFoundError (no events yet)
+    catching_up --> real_time : event lag <= 1.5s
+    real_time --> catching_up : event lag > 4.5s (hysteresis)
+    catching_up --> idle : no events for IDLE_TIMEOUT_SECONDS
+    real_time --> idle : no events for IDLE_TIMEOUT_SECONDS
+    idle --> real_time : event arrives (lag <= 1.5s)
+    idle --> catching_up : event arrives (lag > 1.5s)
+    catching_up --> reducing : interval elapsed or script updated
+    real_time --> reducing : interval elapsed or script updated
+    idle --> reducing : script updated or unreduced events due
+    reducing --> catching_up : return to prior state
+    reducing --> real_time : return to prior state
+    reducing --> idle : return to prior state
+    catching_up --> initializing_workspace : new run boundary reached
+    real_time --> initializing_workspace : new run boundary reached
+    idle --> initializing_workspace : pending new run in Valkey
+    waiting_for_run --> shutting_down : SIGTERM / SIGINT
+    initializing_workspace --> shutting_down : SIGTERM / SIGINT
+    catching_up --> shutting_down : SIGTERM / SIGINT
+    real_time --> shutting_down : SIGTERM / SIGINT
+    idle --> shutting_down : SIGTERM / SIGINT
+    reducing --> shutting_down : SIGTERM / SIGINT
+    shutting_down --> [*] : close consumer & exit
+```
+
+If an unhandled fatal error (such as a Kafka connection failure) escapes the loop, the processor publishes a terminal
+`error` status with `detail` to `instrument:<INSTRUMENT>:processor_state` (best-effort), closes the consumer, and exits
+non-zero so Kubernetes restarts the container.
 
 Notes:
 
-- The processor expects Kafka topics named <INSTRUMENT>_events, <INSTRUMENT>_sampleEnv, and <INSTRUMENT>_runInfo.
+- `main.py` consumes only `<INSTRUMENT>_events` from Kafka; `run_monitor.py` consumes `<INSTRUMENT>_runInfo` and
+  `epics_streamer.py` streams EPICS PVs into Valkey.
 - Mantid is required. For local development outside the container, ensure Mantid is installed and available on
   PYTHONPATH. The processor container image already includes Mantid.
 - The processor fetches reduction scripts from: {FIA_API_URL}/live-data/{instrument}/script and writes them to
-  reduction_script.py. It then imports and executes a function named execute(), refreshing when the source changes.
+  reduction_script.py. It then imports and executes a function named execute(), refreshing and executing immediately
+  when the source changes.
 
 ### Live Data Operator (Kopf)
 

@@ -2,10 +2,28 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
-from streaming_data_types.fbschemas.run_start_pl72.RunStart import RunStart
 
-from live_data_processor.exceptions import TopicIncompleteError
-from live_data_processor.main import find_new_run_start, initialize_run
+from live_data_processor.main import (
+    build_reduction_context,
+    execute_reduction,
+    find_new_run_start,
+)
+from live_data_processor.run_snapshot import RunSnapshot
+from live_data_processor.state_machine import EpicsCursor
+
+
+def _make_snapshot(
+    run_name: str = "MERLIN00075500",
+    start_time_ms: int = 1_795_686_879_000,
+) -> RunSnapshot:
+    return RunSnapshot(
+        run_name=run_name,
+        start_time_ms=start_time_ms,
+        start_timestamp="2026-11-26 09:54:39",
+        detector_ids=(1, 2),
+        spectra=(10, 11),
+    )
+
 
 # clear to prevent redis conn
 logging.getLogger("EXTERNAL").handlers.clear()
@@ -21,212 +39,86 @@ def main_mocks():
         yield
 
 
-@patch("live_data_processor.main.seek_event_consumer_to_runstart")
-@patch("live_data_processor.main.initialize_instrument_workspace")
-@patch("live_data_processor.main.find_latest_run_start")
-def test_initialize_run_success(mock_find, mock_workspace, mock_seek):
-    """Test initializing a run connects everything correctly."""
-    consumer = MagicMock()
-    runinfo = MagicMock()
-    mock_run_start = MagicMock(spec=RunStart)
-
-    # We don't provide run start, it should fall back to find_latest_run_start
-    mock_find.return_value = mock_run_start
-
-    result = initialize_run(consumer, runinfo, run_start=None)
-
-    assert result == mock_run_start
-    mock_find.assert_called_once_with(runinfo, "MERLIN")
-    mock_workspace.assert_called_once_with("MERLIN", "lives", mock_run_start)
-    mock_seek.assert_called_once_with("MERLIN", mock_run_start, consumer)
-
-
-@patch("live_data_processor.main.find_latest_run_start")
-def test_initialize_run_missing_start(mock_find):
-    """Test TopicIncompleteError is raised if no RunStart can be found."""
-    consumer = MagicMock()
-    runinfo = MagicMock()
-
-    mock_find.return_value = None
-
-    with pytest.raises(TopicIncompleteError):
-        initialize_run(consumer, runinfo, run_start=None)
-
-
-@patch("live_data_processor.main.initialize_run")
-@patch("live_data_processor.main.process_message")
-@patch("live_data_processor.main.refresh_reduction_function")
-@patch("live_data_processor.main.get_initial_reduction_function")
-@patch("live_data_processor.main.find_latest_run_start")
 @patch("live_data_processor.main.AddTimeSeriesLog")
 @patch("live_data_processor.main.RemoveWorkspaceHistory")
 @patch("live_data_processor.main.mtd")
-def test_start_live_reduction_reads_valkey(
+def test_execute_reduction_reads_valkey_and_runs_script(
     mock_mtd,
     mock_remove,
     mock_add,
-    mock_find_latest,
-    mock_get_initial,
-    mock_refresh,
-    mock_process,
-    mock_init_run,
 ):
-    """Test that start_live_reduction reads from Valkey when execution interval is reached."""
-    from live_data_processor.main import start_live_reduction, VALKEY_CLIENT
+    """Test that execute_reduction reads EPICS logs from Valkey and invokes the script."""
     import datetime
 
-    run_start_mock = MagicMock(spec=RunStart)
-    run_start_mock.RunName.return_value = b"MERLIN00075500"
-    VALKEY_CLIENT.get.return_value = '{"run_name": "MERLIN00075500"}'
-    # First call: return a valid RunStart. Second call: raise to exit the while True loop.
-    mock_init_run.side_effect = [
-        run_start_mock,
-        StopIteration("break out of while loop"),
-    ]
+    from live_data_processor.main import VALKEY_CLIENT
 
-    # Check the run once before the reduction interval expires.
-    mock_message = MagicMock()
-    mock_events_consumer = MagicMock()
-    mock_events_consumer.__iter__ = MagicMock(
-        return_value=iter([mock_message, mock_message])
-    )
-    mock_runinfo_consumer = MagicMock()
-
-    # Mock Valkey xrange to return some data
-    VALKEY_CLIENT.xrange = MagicMock()
-    VALKEY_CLIENT.xrange.return_value = [
-        (
-            "123-0",
-            {
-                "block_name": "TestBlock",
-                "value": "10.5",
-                "timestamp": "2023-01-01T12:00:00Z",
-            },
-        )
-    ]
-
-    # Force datetime to trigger execution interval immediately.
-    # The first 3 calls to now() set the per-run timers (lines 235-237 in main.py).
-    # Subsequent calls must return a later time so that (now - timer) > interval.
-    now_call_count = 0
-
-    class MockDatetime(datetime.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            nonlocal now_call_count
-            now_call_count += 1
-            if now_call_count <= 3:
-                # Timer initialization: return a baseline time
-                return datetime.datetime(2050, 1, 1, 0, 0, 0, tzinfo=datetime.UTC)
-            if now_call_count <= 5:
-                return datetime.datetime(2050, 1, 1, 0, 0, 4, tzinfo=datetime.UTC)
-            # The next message arrives after the reduction interval.
-            return datetime.datetime(2050, 1, 2, 0, 0, 0, tzinfo=datetime.UTC)
-
-    with patch("live_data_processor.main.datetime.datetime", MockDatetime):
-        with pytest.raises(StopIteration):
-            start_live_reduction(
-                mock_events_consumer,
-                mock_runinfo_consumer,
+    VALKEY_CLIENT.xrange = MagicMock(
+        return_value=[
+            (
+                "123-0",
+                {
+                    "block_name": "TestBlock",
+                    "value": "10.5",
+                    "timestamp": "2023-01-01T12:00:00Z",
+                },
             )
+        ]
+    )
+    VALKEY_CLIENT.hgetall = MagicMock(return_value={})
+    mock_ws = MagicMock()
+    mock_ws.getNumberEvents.return_value = 100
+    mock_mtd.__getitem__.return_value = mock_ws
 
-    mock_find_latest.assert_not_called()
+    reduction_fn = MagicMock()
+    cursor = EpicsCursor()
+    run_start_dt = datetime.datetime(2026, 11, 26, 9, 0, 0, tzinfo=datetime.UTC)
 
-    # Verify xrange was called with the correct stream key
+    execute_reduction(reduction_fn, cursor, run_start_dt)
+
     VALKEY_CLIENT.xrange.assert_called_once()
     args, _ = VALKEY_CLIENT.xrange.call_args
     assert "epics_stream" in args[0]
     assert args[1] == "-"
     assert args[2] == "+"
+    mock_add.assert_called_once_with(
+        "lives", "TestBlock", "2023-01-01T12:00:00Z", "10.5"
+    )
+    mock_remove.assert_called_once_with(mock_ws)
+    reduction_fn.assert_called_once()
+    assert cursor.last_id == "123-0"
 
-    # Verify the Valkey EPICS stream key was deleted at the run boundary
-    VALKEY_CLIENT.delete.assert_called_with("instrument:MERLIN:epics_stream")
 
-    # Verify the values were added to the workspace log
-    mock_add.assert_called_once()
-    mock_add.assert_called_with("lives", "TestBlock", "2023-01-01T12:00:00Z", "10.5")
+def test_build_reduction_context_wires_event_consumer():
+    """Test build_reduction_context wires dependencies and configuration into ReductionContext."""
+    consumer = MagicMock()
+    ctx = build_reduction_context(consumer)
+
+    assert ctx.instrument == "MERLIN"
+    assert ctx.events_consumer is consumer
 
 
 @pytest.mark.parametrize(
-    ("reported_name", "candidate_name", "candidate_time", "should_switch"),
+    ("reported_name", "reported_time", "should_switch"),
     [
-        ("MERLIN00075472", "MERLIN00075500", 1000, False),
-        ("MERLIN00075472", "MERLIN00075472", 500, False),
-        ("MERLIN00075501", "MERLIN00075501", 2000, True),
+        ("MERLIN00075500", 1000, False),
+        ("MERLIN00075472", 500, False),
+        ("MERLIN00075501", 2000, True),
     ],
 )
-@patch("live_data_processor.main.find_latest_run_start")
-def test_find_new_run_start(
-    mock_find, reported_name, candidate_name, candidate_time, should_switch
-):
+def test_find_new_run_start(reported_name, reported_time, should_switch):
     from live_data_processor.main import VALKEY_CLIENT
 
-    current = MagicMock(spec=RunStart)
-    current.StartTime.return_value = 1000
-    candidate = MagicMock(spec=RunStart)
-    candidate.RunName.return_value = candidate_name.encode()
-    candidate.StartTime.return_value = candidate_time
-    mock_find.return_value = candidate
-    VALKEY_CLIENT.get.return_value = f'{{"run_name": "{reported_name}"}}'
-
-    result = find_new_run_start(MagicMock(), current, "MERLIN00075500")
-
-    assert result is (candidate if should_switch else None)
-
-
-def test_run_boundary_keeps_events_in_their_own_workspace(monkeypatch):
-    import datetime
-    from types import SimpleNamespace
-
-    import live_data_processor.main as processor
-
-    old_run = MagicMock(spec=RunStart)
-    old_run.RunName.return_value = b"old-run"
-    next_run = MagicMock(spec=RunStart)
-    next_run.RunName.return_value = b"next-run"
-    next_run.StartTime.return_value = 2000
-
-    old_events = [
-        SimpleNamespace(timestamp=timestamp, offset=timestamp)
-        for timestamp in (1998, 1999)
+    current = _make_snapshot("MERLIN00075500", 1000)
+    candidate = _make_snapshot(reported_name, reported_time)
+    VALKEY_CLIENT.get.side_effect = [
+        candidate.to_summary_json(),
+        candidate.to_snapshot_json(),
     ]
-    next_event = SimpleNamespace(timestamp=2000, offset=2000)
-    events = MagicMock()
-    # Reinitializing seeks back to the first record for the new run.
-    events.__iter__.side_effect = [iter([*old_events, next_event]), iter([next_event])]
-    initialize = MagicMock(side_effect=[old_run, next_run, StopIteration])
-    process = MagicMock()
-    lifecycle = MagicMock()
-    lifecycle.attach_mock(initialize, "initialize")
-    lifecycle.attach_mock(process, "process")
-    detect = MagicMock(side_effect=[next_run, None])
 
-    real_datetime = datetime.datetime
-    baseline = real_datetime(2050, 1, 1, tzinfo=datetime.UTC)
-    ticks = iter(range(0, 100, 5))
+    result = find_new_run_start(current)
 
-    class Clock(real_datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return baseline + datetime.timedelta(seconds=next(ticks))
-
-    monkeypatch.setattr(processor.datetime, "datetime", Clock)
-    monkeypatch.setattr(processor, "initialize_run", initialize)
-    monkeypatch.setattr(processor, "process_message", process)
-    monkeypatch.setattr(processor, "find_new_run_start", detect)
-    monkeypatch.setattr(processor, "get_initial_reduction_function", MagicMock())
-
-    with pytest.raises(StopIteration):
-        processor.start_live_reduction(events, MagicMock())
-
-    assert [(call[0], call.args[-1]) for call in lifecycle.mock_calls] == [
-        ("initialize", None),
-        ("process", old_events[0]),
-        ("process", old_events[1]),
-        ("initialize", next_run),
-        ("process", next_event),
-        ("initialize", None),
-    ]
+    VALKEY_CLIENT.get.side_effect = None
+    assert result == (candidate if should_switch else None)
 
 
 def _make_ev42_event(
@@ -537,32 +429,3 @@ def test_load_epics_logs_partial_failure_does_not_duplicate_applied_entries(
         ("Chopper_Delay", "2026-11-26T09:01:05+00:00", "2573.0"),
         ("Disc_Speed", "2026-11-26T09:01:10+00:00", "50.0"),
     ]
-
-
-@patch("live_data_processor.main.seek_event_consumer_to_runstart")
-@patch("live_data_processor.main.initialize_instrument_workspace")
-def test_initialize_run_logs_clean_run_info_and_resets_catchup(
-    _mock_workspace, _mock_seek, monkeypatch
-):
-    """Verify initialize_run logs run name/timestamp cleanly and resets catch-up tracking."""
-    import live_data_processor.main as processor
-
-    mock_logger = MagicMock()
-    monkeypatch.setattr(processor, "external_logger", mock_logger)
-    monkeypatch.setattr(processor, "CATCHUP_START_TIME", 0.0)
-    monkeypatch.setattr(processor, "IS_CATCHING_UP", False)
-    monkeypatch.setattr(processor.time, "time", lambda: 1234.5)
-
-    run_start = MagicMock(spec=RunStart)
-    run_start.RunName.return_value = b"MERLIN00075560"
-    run_start.StartTime.return_value = 1_795_686_879_000  # 2026-11-26 09:54:39 UTC
-
-    processor.initialize_run(MagicMock(), MagicMock(), run_start=run_start)
-
-    assert processor.CATCHUP_START_TIME == 1234.5
-    assert processor.IS_CATCHING_UP is True
-    mock_logger.info.assert_called_once_with(
-        "Initializing run %s (started at %s)",
-        "MERLIN00075560",
-        "2026-11-26 09:54:39",
-    )
