@@ -30,19 +30,21 @@ from streaming_data_types.fbschemas.eventdata_ev42.EventMessage import EventMess
 from streaming_data_types.fbschemas.eventdata_ev42.FacilityData import FacilityData
 from streaming_data_types.fbschemas.isis_event_info_is84.ISISData import ISISData
 from streaming_data_types.fbschemas.isis_event_info_is84.RunState import RunState
-from streaming_data_types.fbschemas.run_start_pl72.RunStart import RunStart
 from streaming_data_types.utils import get_schema
 
-from live_data_processor.exceptions import OffsetNotFoundError, TopicIncompleteError
+from live_data_processor.exceptions import OffsetNotFoundError, RunSnapshotUnavailableError
 from live_data_processor.kafka_io import (
     datetime_from_record_timestamp,
-    find_latest_run_start,
     get_consumer_lag,
     seek_event_consumer_to_runstart,
-    setup_consumers,
+    setup_event_consumer,
 )
 from live_data_processor.loggers import VALKEY_CLIENT, capture_and_tee, setup_loggers
-from live_data_processor.run_monitor import extract_run_name
+from live_data_processor.run_snapshot import (
+    RunSnapshot,
+    load_newer_run_snapshot,
+    load_run_snapshot,
+)
 from live_data_processor.scripts import (
     get_initial_reduction_function,
     refresh_reduction_function,
@@ -351,39 +353,36 @@ def _shutdown(signum: int, frame: FrameType | None) -> None:
 
 def initialize_run(
     events_consumer: KafkaConsumer,
-    runinfo_consumer: KafkaConsumer,
-    run_start: RunStart | None = None,
-) -> RunStart:
+    run_snapshot: RunSnapshot | None = None,
+) -> RunSnapshot:
     """
-    Initialize a run by finding the latest RunStart, preparing workspace, and seeking consumers.
+    Initialize a run from a Valkey run snapshot, prepare the workspace, and seek the event consumer.
 
-    This either uses the provided run_start or locates the latest one on the
-    runInfo topic. It initializes the Mantid workspace for the instrument and
+    This uses the provided run_snapshot or loads the latest snapshot published to Valkey
+    by the run monitor. It initializes the Mantid workspace for the instrument and
     seeks the events consumer to the run start timestamp.
 
     :param events_consumer: Kafka consumer subscribed to the <instrument>_events topic.
-    :param runinfo_consumer: Kafka consumer for <instrument>_runInfo used to locate RunStart.
-    :param run_start: Optional RunStart message to use; if None, the latest will be fetched.
-    :return: The RunStart message that was resolved and used to initialize the run.
-    :raises TopicIncompleteError: If no RunStart message can be found on runInfo.
+    :param run_snapshot: Optional RunSnapshot to use; if None, the latest will be loaded from Valkey.
+    :return: The RunSnapshot that was resolved and used to initialize the run.
+    :raises RunSnapshotUnavailableError: If no valid RunSnapshot is available in Valkey.
     """
     global CATCHUP_START_TIME, IS_CATCHING_UP  # noqa: PLW0603
 
-    if run_start is None:
-        external_logger.info("Initializing latest run...")
-        run_start = find_latest_run_start(runinfo_consumer, INSTRUMENT)
-        if run_start is None:
-            raise TopicIncompleteError("No RunStart found in runInfo")
+    if run_snapshot is None:
+        external_logger.info("Looking up latest run snapshot from Valkey...")
+        run_snapshot = load_run_snapshot(VALKEY_CLIENT, INSTRUMENT)
+        if run_snapshot is None:
+            raise RunSnapshotUnavailableError(f"No valid run snapshot found in Valkey for {INSTRUMENT}")
 
-    run_name = extract_run_name(run_start) or "unknown"
-    run_start_str = datetime_from_record_timestamp(run_start.StartTime())
-    external_logger.info("Initializing run %s (started at %s)", run_name, run_start_str)
+    run_start_str = datetime_from_record_timestamp(run_snapshot.start_time_ms)
+    external_logger.info("Initializing run %s (started at %s)", run_snapshot.run_name, run_start_str)
 
-    initialize_instrument_workspace(INSTRUMENT, LIVE_WS_NAME, run_start)
-    seek_event_consumer_to_runstart(INSTRUMENT, run_start, events_consumer)
+    initialize_instrument_workspace(INSTRUMENT, LIVE_WS_NAME, run_snapshot)
+    seek_event_consumer_to_runstart(INSTRUMENT, run_snapshot, events_consumer)
     CATCHUP_START_TIME = time.time()
     IS_CATCHING_UP = True
-    return run_start
+    return run_snapshot
 
 
 def process_message(message: Any) -> None:
@@ -398,67 +397,35 @@ def process_message(message: Any) -> None:
         process_events(events)
 
 
-def find_new_run_start(
-    runinfo_consumer: KafkaConsumer,
-    current_run_start: RunStart,
-    current_run_name: str | None,
-) -> RunStart | None:
+def find_new_run_start(current_run: RunSnapshot) -> RunSnapshot | None:
     """
-    Resolve a run change reported by Valkey to a matching Kafka RunStart.
-    :param runinfo_consumer: The Kafka consumer for the instrument's run-info topic.
-    :param current_run_start: The RunStart record for the active workspace.
-    :param current_run_name: The decoded name of the active run, if available.
-    :return: The matching newer RunStart record, or None if no change is confirmed.
+    Check Valkey for a newer run snapshot published by the run monitor.
+    :param current_run: The RunSnapshot for the active workspace.
+    :return: The newer RunSnapshot, or None if no newer run is available.
     """
-    latest_run_data = VALKEY_CLIENT.get(f"instrument:{INSTRUMENT}:current_run")
-    if latest_run_data is None:
-        return None
-
-    try:
-        latest_run_name = json.loads(latest_run_data)["run_name"]
-    except (ValueError, KeyError, TypeError):
-        internal_logger.warning("Invalid current run data in Valkey")
-        return None
-    if not latest_run_name or latest_run_name == current_run_name:
-        return None
-
-    try:
-        candidate = find_latest_run_start(runinfo_consumer, INSTRUMENT)
-    except TopicIncompleteError:
-        return None
-    if (
-        candidate is not None
-        and extract_run_name(candidate) == latest_run_name
-        and candidate.StartTime() > current_run_start.StartTime()
-    ):
-        return candidate
-    return None
+    return load_newer_run_snapshot(VALKEY_CLIENT, INSTRUMENT, current_run)
 
 
-def start_live_reduction(  # noqa: PLR0915
-    events_consumer: KafkaConsumer,
-    runinfo_consumer: KafkaConsumer,
-) -> None:
+def start_live_reduction(events_consumer: KafkaConsumer) -> None:  # noqa: PLR0915
     """
     Initialize the workspace and process events for successive instrument runs.
 
-    Load EPICS time-series logs from Valkey before invoking the reduction script.
+    Reads run metadata from Valkey snapshots published by the run monitor and
+    loads EPICS time-series logs from Valkey before invoking the reduction script.
 
     :param events_consumer: The Kafka consumer for the instrument's event topic.
-    :param runinfo_consumer: The Kafka consumer used to resolve run starts.
     :return: None.
     """
-    current_run_start: RunStart | None = None
+    current_run: RunSnapshot | None = None
     reduction_function: Callable[[], None] = get_initial_reduction_function(INSTRUMENT)
 
     while True:
         try:
-            current_run_start = initialize_run(
+            current_run = initialize_run(
                 events_consumer,
-                runinfo_consumer,
-                current_run_start,
+                current_run,
             )
-        except (TopicIncompleteError, OffsetNotFoundError) as ex:
+        except (RunSnapshotUnavailableError, OffsetNotFoundError) as ex:
             external_logger.warning("No run could be found. Retrying in %s seconds...", RUN_CHECK_INTERVAL)
             internal_logger.warning("Could not initialize run: %s. Retrying in %s seconds...", ex, RUN_CHECK_INTERVAL)
             time.sleep(RUN_CHECK_INTERVAL)
@@ -471,7 +438,7 @@ def start_live_reduction(  # noqa: PLR0915
 
         external_logger.info(
             "Run began at %s",
-            datetime_from_record_timestamp(current_run_start.StartTime()),
+            datetime_from_record_timestamp(current_run.start_time_ms),
         )
         internal_logger.info(
             "Starting live data reduction loop, script will execute every %s seconds", SCRIPT_EXECUTION_INTERVAL
@@ -488,25 +455,25 @@ def start_live_reduction(  # noqa: PLR0915
             SCRIPT_EXECUTION_INTERVAL,
         )
 
-        next_run_start = None
-        pending_run_start = None
-        current_run_name = extract_run_name(current_run_start)
-        run_start_dt = datetime.datetime.fromtimestamp(current_run_start.StartTime() / 1000.0, tz=datetime.UTC)
+        next_run: RunSnapshot | None = None
+        pending_run: RunSnapshot | None = None
+        run_start_dt = datetime.datetime.fromtimestamp(current_run.start_time_ms / 1000.0, tz=datetime.UTC)
         epics_cursor = EpicsCursor()
 
         # Consume events until we detect a new run, then break to reinitialize.
         for message in events_consumer:
             now = datetime.datetime.now(tz=datetime.UTC)
-            if pending_run_start is None and (now - run_last_checked_time).total_seconds() > RUN_CHECK_INTERVAL:
+            if pending_run is None and (now - run_last_checked_time).total_seconds() > RUN_CHECK_INTERVAL:
                 run_last_checked_time = now
-                pending_run_start = find_new_run_start(runinfo_consumer, current_run_start, current_run_name)
+                pending_run = find_new_run_start(current_run)
 
             # Use the same Kafka record timestamp as the seek for the next run.
-            if pending_run_start is not None and message.timestamp >= pending_run_start.StartTime():
-                next_run_start = pending_run_start
+            if pending_run is not None and message.timestamp >= pending_run.start_time_ms:
+                next_run = pending_run
                 external_logger.info(
-                    "New run detected: RunStart message at %s",
-                    datetime_from_record_timestamp(next_run_start.StartTime()),
+                    "New run detected: %s started at %s",
+                    next_run.run_name,
+                    datetime_from_record_timestamp(next_run.start_time_ms),
                 )
                 break
 
@@ -545,7 +512,7 @@ def start_live_reduction(  # noqa: PLR0915
                         SCRIPT_EXECUTION_INTERVAL,
                     )
 
-        current_run_start = next_run_start
+        current_run = next_run
 
 
 def main() -> None:
@@ -565,7 +532,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    # Setup consumers
+    # Setup event consumer (run metadata is read from Valkey snapshots published by run_monitor)
     kafka_config: dict[str, object] = {
         "bootstrap_servers": f"{KAFKA_IP}:{KAFKA_PORT}",
         "auto_offset_reset": "latest",
@@ -575,12 +542,9 @@ def main() -> None:
         "security_protocol": "PLAINTEXT",
         "api_version_auto_timeout_ms": 60000,
     }
-    events_consumer, runinfo_consumer = setup_consumers(INSTRUMENT, kafka_config)
+    events_consumer = setup_event_consumer(INSTRUMENT, kafka_config)
 
-    start_live_reduction(
-        events_consumer,
-        runinfo_consumer,
-    )
+    start_live_reduction(events_consumer)
 
 
 if __name__ == "__main__":

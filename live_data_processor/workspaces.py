@@ -13,24 +13,24 @@ from mantid.simpleapi import (
     GroupDetectors,
     LoadEmptyInstrument,
 )
-from streaming_data_types.fbschemas.run_start_pl72.RunStart import RunStart
 
 from live_data_processor.loggers import capture_and_tee
+from live_data_processor.run_snapshot import RunSnapshot
 
 INSTRUMENT = os.environ.get("INSTRUMENT", "MERLIN").upper()
 
 
-def initialize_instrument_workspace(instrument: str, workspace_name: str, run_start: RunStart) -> None:
+def initialize_instrument_workspace(instrument: str, workspace_name: str, run_snapshot: RunSnapshot) -> None:
     """
     Initialize the instrument workspace for a new run.
 
-    This function extracts the run name from the provided RunStart message, logs the
-    start of the new run, and loads an empty instrument workspace for the specified
-    instrument. The workspace is configured to handle event data.
+    This function loads an empty instrument workspace for the specified instrument,
+    applies the detector-to-spectrum mapping and start time from the Valkey run snapshot,
+    and prepares the workspace to accumulate neutron events and proton charge.
 
     :param instrument: The name of the instrument to initialize the workspace for.
     :param workspace_name: The name to assign to the newly created workspace.
-    :param run_start: The RunStart message containing information about the new run.
+    :param run_snapshot: The Valkey RunSnapshot containing run metadata and detector mapping.
     :return: None
     """
     external_logger = logging.getLogger(f"external_{INSTRUMENT}")
@@ -39,12 +39,12 @@ def initialize_instrument_workspace(instrument: str, workspace_name: str, run_st
 
     with capture_and_tee(external_logger):
         LoadEmptyInstrument(InstrumentName=instrument, OutputWorkspace=workspace_name, MakeEventWorkspace=True)
-        detector_ids = run_start.DetectorSpectrumMap().DetectorIdAsNumpy()
-        spectrum = run_start.DetectorSpectrumMap().SpectrumAsNumpy()
+        detector_ids = np.array(run_snapshot.detector_ids)
+        spectrum = np.array(run_snapshot.spectra)
         ws = mtd[workspace_name]
         ws.getAxis(0).setUnit("TOF")
 
-        start_time_ms = run_start.StartTime()
+        start_time_ms = run_snapshot.start_time_ms
         if start_time_ms > 0:
             start_iso = datetime.datetime.fromtimestamp(start_time_ms / 1000.0, tz=datetime.UTC).strftime(
                 "%Y-%m-%dT%H:%M:%S"
