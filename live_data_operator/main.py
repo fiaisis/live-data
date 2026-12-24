@@ -10,7 +10,7 @@ from http import HTTPStatus
 from typing import Any
 
 import kopf
-from kubernetes.client import (  # type: ignore
+from kubernetes.client import (
     ApiClient,
     ApiException,
     AppsV1Api,
@@ -174,7 +174,10 @@ def skip_conflict(func: Callable[..., Any]) -> Callable[..., Any]:
             return func(*args, **kwargs)
         except ApiException as exc:
             if exc.status == HTTPStatus.CONFLICT:
-                logger.info("resource created by %s already exists, skipping creation", func.__name__)
+                logger.info(
+                    "resource created by %s already exists, skipping creation",
+                    getattr(func, "__name__", repr(func)),
+                )
             else:
                 raise
 
@@ -451,7 +454,7 @@ def start_live_data_processor(instrument: str, resource_uid: str) -> None:
             raise
 
 
-@kopf.on.create("livedataprocessors")
+@kopf.on.create("livedataprocessors")  # ty: ignore[invalid-argument-type]
 def create_fn(body: Any, spec: Any, **kwargs: Any) -> None:
     """
     Handle the creation of a LiveDataProcessor custom resource in Kubernetes.
@@ -473,7 +476,7 @@ def create_fn(body: Any, spec: Any, **kwargs: Any) -> None:
     start_live_data_processor(instrument, body["metadata"]["uid"])
 
 
-@kopf.on.resume("livedataprocessors")
+@kopf.on.resume("livedataprocessors")  # ty: ignore[invalid-argument-type]
 def resume_fn(body: Any, spec: Any, **kwargs: Any) -> None:
     """
     Handle the resumption of a LiveDataProcessor custom resource in Kubernetes.
